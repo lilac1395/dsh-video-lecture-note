@@ -96,7 +96,7 @@ README = '''# DeepSeek Harness 视频讲义插件 __VERSION__
 
 def build():
     archive = ROOT / PACKAGE
-    expected = {'index.js', 'package.json', 'LECTURE.md', 'README.md', 'install.ps1',
+    expected = {'index.js', 'package.json', 'LECTURE.md', 'README.md', 'install.ps1', 'LICENSE',
                 'frames.py', 'source.py', 'worker.py', 'requirements.txt', 'cordis.patch.yml'}
     with tarfile.open(archive) as tar:
         names = tar.getnames()
