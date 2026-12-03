@@ -62,12 +62,15 @@ def extract(folder, meta, args):
     images = folder / "images"
     images.mkdir(exist_ok=True)
     for sec in times[cursor:cursor+8]:
-        data = binary("ffmpeg", "-v", "error", "-ss", sec, "-i", media, "-frames:v", "1",
-                      "-vf", "scale='min(1440,iw)':-2", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-").stdout
-        if not data:
-            continue
-        file = images / f"{sec:06}-{hashlib.sha256(data).hexdigest()[:12]}.jpg"
-        file.write_bytes(data)
+        file = next(images.glob(f'{sec:06}-*.jpg'), None)
+        reused = file is not None
+        if file is None:
+            data = binary("ffmpeg", "-v", "error", "-ss", sec, "-i", media, "-frames:v", "1",
+                          "-vf", "scale='min(1440,iw)':-2", "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "3", "-").stdout
+            if not data:
+                continue
+            file = images / f"{sec:06}-{hashlib.sha256(data).hexdigest()[:12]}.jpg"
+            file.write_bytes(data)
         side = file.with_suffix(".json")
         if not side.exists():
             from rapidocr_onnxruntime import RapidOCR
@@ -75,5 +78,6 @@ def extract(folder, meta, args):
             lines, _ = ocr(np.asarray(Image.open(file).convert("RGB"))[:, :, ::-1].copy())
             side.write_text(json.dumps([line[1] for line in lines or []], ensure_ascii=False), encoding="utf8")
         result.append({"seconds":sec,"image":file.as_posix(),"markdown":f"![{sec} 秒画面](images/{file.name})",
-                       "ocr":json.loads(side.read_text(encoding="utf8"))})
+                       "ocr":json.loads(side.read_text(encoding="utf8")), 'cached':reused,
+                       'warning':'OCR 是候选文字，不保证公式正确；请查看原图核对。'})
     return {"frames":result,"next":cursor+8 if cursor+8 < len(times) else None}

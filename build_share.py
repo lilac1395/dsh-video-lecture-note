@@ -1,6 +1,5 @@
 """Build the Windows sharing bundle without local data or dependencies."""
 import hashlib
-import io
 import json
 import tarfile
 import zipfile
@@ -11,7 +10,8 @@ VERSION = json.loads((ROOT / 'package.json').read_text('utf8'))['version']
 PACKAGE = f'dsh-video-lecture-note-{VERSION}.tgz'
 PREFIX = f'dsh-video-lecture-note-{VERSION}-Windows'
 
-INSTALL = r'''$ErrorActionPreference = 'Stop'
+INSTALL = r'''param([switch]$CheckOnly)
+$ErrorActionPreference = 'Stop'
 try {
     $archive = Join-Path $PSScriptRoot '__PACKAGE__'
     $runtime = Join-Path $env:USERPROFILE '.dsh\video-lecture-runtime'
@@ -23,19 +23,24 @@ try {
         throw '请先安装 DeepSeek Harness Windows 桌面版并启动一次，再运行此安装程序。当前支持默认的按用户安装位置。'
     }
     $node = Get-Command node -ErrorAction SilentlyContinue
-    if (!$node) { throw '请先安装 Node.js 22 或更新版本，并重新打开此安装程序。YouTube 提取需要 JavaScript 运行时。' }
-    $major = (& node -p 'process.versions.node.split(".")[0]')
-    if ($LASTEXITCODE -ne 0 -or [int]$major -lt 22) { throw '需要 Node.js 22 或更新版本。' }
+    if (!$node) { throw '请先安装 Node.js 22.12 或更新版本，并重新打开此安装程序。YouTube 提取需要 JavaScript 运行时。' }
+    $nodeVersion = & node --version
+    if ($LASTEXITCODE -ne 0 -or $nodeVersion -notmatch '^v(\d+)\.(\d+)\.') { throw '无法读取 Node.js 版本。' }
+    if ([int]$Matches[1] -lt 22 -or ([int]$Matches[1] -eq 22 -and [int]$Matches[2] -lt 12)) { throw '需要 Node.js 22.12 或更新版本。' }
     foreach ($tool in @('ffmpeg', 'ffprobe')) {
         $found = Get-Command $tool -ErrorAction SilentlyContinue
         if (!$found) {
-            $pattern = Join-Path $env:LOCALAPPDATA "Microsoft\WinGet\Packages\Gyan.FFmpeg*\**\$tool.exe"
-            $found = Get-Item -Path $pattern -ErrorAction SilentlyContinue | Select-Object -First 1
+            $packages = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+            $found = Get-ChildItem -Path (Join-Path $packages 'Gyan.FFmpeg*') -Filter "$tool.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         }
         if (!$found) { throw "缺少 $tool。请按使用说明安装 FFmpeg 后重试。" }
     }
-    $actualHash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    $stream = [IO.File]::OpenRead($archive)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $actualHash = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','') }
+    finally { $stream.Dispose(); $hasher.Dispose() }
     if ($actualHash -ne '__HASH__') { throw '插件包校验失败，请重新取得完整 ZIP。' }
+    if ($CheckOnly) { Write-Host '环境与安装包预检通过；尚未安装或修改插件。'; exit 0 }
     $network = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
     if ($network.ProxyEnable -and $network.ProxyServer -match '^[\w.-]+:\d+$') {
         $env:HTTPS_PROXY = $env:HTTP_PROXY = $env:ALL_PROXY = "http://$($network.ProxyServer)"
@@ -67,7 +72,7 @@ README = '''# DeepSeek Harness 视频讲义插件 __VERSION__
 ## 安装
 
 1. 先安装 DeepSeek Harness，并启动一次，完成模型登录或配置。
-2. 安装 Node.js 22 或更新版本，以及含 ffmpeg、ffprobe 的 FFmpeg。已装好可以跳过。
+2. 安装 Node.js 22.12 或更新版本，以及含 ffmpeg、ffprobe 的 FFmpeg。已装好可以跳过。
    - Node.js 官方下载 https://nodejs.org/
    - FFmpeg 安装方法 https://ffmpeg.org/download.html
    - 也可在终端执行 `winget install --id OpenJS.NodeJS.LTS -e` 和 `winget install --id Gyan.FFmpeg -e`。
@@ -84,25 +89,30 @@ README = '''# DeepSeek Harness 视频讲义插件 __VERSION__
 
 ## 文件位置与费用
 
-讲义和配图保存在 Windows 文档目录的“视频学习资料库”，从“索引.md”查找。转写模型、缓存媒体和独立 Python 环境位于用户目录 `.dsh/video-lecture-runtime`。已有手写修改的讲义会保留，新生成内容另存为新版。
+讲义和配图保存在 Windows 文档目录的“视频学习资料库”，总索引打开最新生成版本，“版本.md”可打开旧稿与批注。相同输入复用已完成的材料，字幕更新时可要求刷新。转写模型、缓存媒体和独立 Python 环境位于用户目录 `.dsh/video-lecture-runtime`。
+
+本包包含 KaTeX 公式渲染器。公式可渲染不代表数学正确，答案仍需独立复算。归档会保存格式检查记录。本地视频回看依赖原文件路径及阅读器支持，分享或移动媒体后需要重新关联。
 
 转写和 OCR 在本机运行。讲义由 Harness 当前模型撰写，材料会按其设置发送给模型，模型用量按对方自己的账号计费。安装包未包含 Whisper 模型、Python 依赖、FFmpeg 或 Node.js。
 
 ## 安装失败
 
 窗口会保留错误信息。网络失败可检查系统代理后重试。若 Harness 安装在自定义位置，需要在 install.ps1 中修改对应路径。重试会复用已经安装的依赖。
+可在解压目录运行 `powershell -ExecutionPolicy Bypass -File .\\install.ps1 -CheckOnly` 只做环境与安装包预检，不修改现有插件。
 '''
 
 
 def build():
     archive = ROOT / PACKAGE
     expected = {'index.js', 'package.json', 'LECTURE.md', 'README.md', 'install.ps1', 'LICENSE',
-                'frames.py', 'source.py', 'worker.py', 'requirements.txt', 'cordis.patch.yml'}
+                'frames.py', 'source.py', 'worker.py', 'requirements.txt', 'cordis.patch.yml',
+                'validation.py', 'math_check.mjs', 'ROADMAP.md'}
     with tarfile.open(archive) as tar:
         names = tar.getnames()
-        assert len(names) == len(expected)
-        assert set(names) == {'package/' + name for name in expected}
-        for name in ('index.js', 'frames.py', 'source.py', 'worker.py'):
+        assert {n for n in names if not n.startswith('package/node_modules/')} == {'package/' + name for name in expected}
+        assert 'package/node_modules/katex/dist/katex.mjs' in names
+        assert 'package/node_modules/katex/LICENSE' in names
+        for name in expected:
             assert tar.extractfile('package/' + name).read() == (ROOT / name).read_bytes()
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
     installer = INSTALL.replace('__PACKAGE__', PACKAGE).replace('__HASH__', digest).replace('__VERSION__', VERSION)
