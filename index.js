@@ -14,11 +14,15 @@ const markdown = string("完整讲义 Markdown，使用返回的回看链接及�
 const tools = {
   prepare: ["获取视频材料；无字幕时可再次调用启用离线转写", {
     url: string("B站或 YouTube 单条视频链接"), media: string("用户提供的本地视频或音频绝对路径"),
-    subtitle: string("用户提供的本地 SRT/VTT/ASS 字幕绝对路径"), asr: {type:"boolean",description:"已告知模型下载后使用本地语音转写"}
+    subtitle: string("用户提供的本地 SRT/VTT/ASS 字幕绝对路径"), asr: {type:"boolean",description:"已告知模型下载后使用本地语音转写"},
+    refresh: {type:"boolean",description:"忽略已完成材料缓存，重新获取；远程字幕更新时使用"}
   }],
-  read: ["按时间顺序分页读取字幕、原话和回看链接", {job, cursor:{type:"number",description:"起始字幕序号，首段为 0"}}],
+  read: ["按时间顺序分页读取字幕、原话和回看链接", {job, cursor:{type:"number",description:"起始字幕序号，首段为 0"},
+    limit:{type:"number",description:"每页字幕条数，默认 65，最多 200"},
+    max_chars:{type:"number",description:"每页文本字符预算，默认 4500，最多 16000"}}],
+  evidence: ["复查时间点前后十秒的原字幕，核对回看链接是否支持正文", {job,seconds:string("逗号分隔的秒数，最多八个",true)}],
   frames: ["提取关键画面，返回 OCR、图片路径和对应时间", {job, seconds:string("可选，逗号分隔的精确秒数，最多八个"),cursor:{type:"number",description:"自动候选画面分页起点，首段为 0"}}],
-  check: ["检查讲义的公式、插图和回看链接", {job, markdown}],
+  check: ["渲染检查公式语法及图片、链接格式；不能证明数学结论或答案正确", {job, markdown}],
   archive: ["校验并将完整讲义和插图写入本地学习资料库", {job, markdown, topic:string("课程或主题，默认待分类")}]
 };
 function run(action, args) {

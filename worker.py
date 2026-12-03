@@ -4,9 +4,12 @@ import re
 import shutil
 import sys
 import uuid
+import hashlib
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
 from filelock import FileLock
+from validation import check_math, prose_only
 
 from source import (CACHE, binary, checked_file, configure_network, cues, download,
                     library, local_key, platform_subs, resolve, transcribe, validate_url)
@@ -26,6 +29,45 @@ def read_json(path):
 
 
 def prepare(args):
+    # File stats invalidate ordinary edits without rehashing an entire video on a hit.
+    # Explicit refresh handles remote subtitle updates and metadata-preserving edits.
+    identity = {'schema': 1, 'url': args.get('url', '').strip()}
+    if identity['url']:
+        validate_url(identity['url'])
+    for field, extensions in (
+        ('media', {'.mp4','.mkv','.webm','.mov','.flv','.m4a','.mp3','.wav','.avi','.aac','.ogg'}),
+        ('subtitle', {'.srt','.vtt','.ass','.ssa'}),
+    ):
+        path = checked_file(args.get(field), extensions)
+        if path:
+            stat = path.stat()
+            identity[field] = [str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+    request = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    requests = CACHE / '.requests'
+    requests.mkdir(parents=True, exist_ok=True)
+    pointer = requests / (request + '.json')
+    with FileLock(str(pointer.with_suffix('.lock')), timeout=3600):
+        if pointer.exists() and not args.get('refresh'):
+            try:
+                job = read_json(pointer)['job']
+                if re.fullmatch(r'[a-f0-9]{32}', job):
+                    meta = read_json(CACHE/job/'material.json')
+                    if meta.get('rows'):
+                        return prepared_result(CACHE/job, meta, cached=True)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        result = prepare_new(args)
+        if result.get('job') and not result.get('needs_asr'):
+            write(pointer, json.dumps({'job':result['job']}))
+        return result
+
+
+def prepared_result(folder, meta, cached=False):
+    return {'job':folder.name, 'title':meta['title'], 'source':meta['source'],
+            'duration':meta['duration'], 'cues':len(meta['rows']), 'cached':cached}
+
+
+def prepare_new(args):
     media = checked_file(args.get("media"), {".mp4",".mkv",".webm",".mov",".flv",".m4a",".mp3",".wav",".avi",".aac",".ogg"})
     subs = checked_file(args.get("subtitle"), {".srt",".vtt",".ass",".ssa"})
     url = args.get("url", "").strip()
@@ -56,7 +98,7 @@ def prepare(args):
     folder = CACHE / uuid.uuid4().hex
     folder.mkdir(parents=True)
     try:
-        title = info.get("title") or (media or subs).stem
+        title = info.get("title") or ((media or subs).stem if media or subs else key)
         rows, origin = (cues(subs), "本地字幕") if subs else platform_subs(info, folder)
         if not rows:
             if not args.get("asr"):
@@ -72,7 +114,7 @@ def prepare(args):
         meta = dict(title=title,key=key,url=base,media=str(media) if media else "",source=origin,
                     duration=duration,rows=sorted(rows))
         write(folder/"material.json", json.dumps(meta,ensure_ascii=False))
-        return {"job":folder.name,"title":title,"source":origin,"duration":duration,"cues":len(rows)}
+        return prepared_result(folder, meta)
     finally:
         if not (folder/"material.json").exists():
             shutil.rmtree(folder)
@@ -88,15 +130,31 @@ def link(meta, sec):
 
 def read(meta, args):
     start = max(0,int(args.get("cursor",0)))
+    limit = min(200, max(1, int(args.get('limit', 65))))
+    max_chars = min(16000, max(500, int(args.get('max_chars', 4500))))
     result, size = [], 0
     for begin,end,line in meta["rows"][start:]:
         sec = int(begin)
         result.append({"start":begin,"end":end,"text":line,"link":f"[{sec//60}:{sec%60:02d}]({link(meta,sec)})"})
         size += len(line)
-        if size >= 4500 or len(result) >= 65:
+        if size >= max_chars or len(result) >= limit:
             break
     cursor = start+len(result)
-    return {"source":meta["source"],"cues":result,"next":cursor if cursor<len(meta["rows"]) else None}
+    return {"source":meta["source"],"cues":result,"next":cursor if cursor<len(meta["rows"]) else None,
+            "total":len(meta['rows']), "read_until":cursor}
+
+
+def evidence(meta, seconds):
+    times = [float(s) for s in seconds.split(',')]
+    if not times or len(times) > 8 or any(not 0 <= s < meta['duration'] for s in times):
+        raise ValueError('每次最多八个时间点，秒数应在视频范围内')
+    result = []
+    for sec in times:
+        rows = [dict(start=a, end=b, text=t) for a,b,t in meta['rows']
+                if b >= sec-10 and a <= sec+10]
+        result.append({'seconds':sec, 'link':link(meta,int(sec)), 'cues':rows,
+                       'warning': '需核对这些原文是否支持讲义内容；空白表示附近没有字幕'})
+    return {'source':meta['source'], 'evidence':result, 'content_verified':False}
 
 
 def image_paths(md):
@@ -109,15 +167,13 @@ def check(folder, meta, md):
     errors = []
     if not md.strip().startswith("# ") or not re.search(r"^## ", md, re.M):
         errors.append("需要标题与知识点小节")
-    body = re.sub(r"\x60{3}.*?\x60{3}|\x60[^\x60\n]*\x60", "", md, flags=re.S)
-    if len(re.findall(r"(?<!\\)\$\$", body)) % 2 or len(re.findall(r"(?<![\\$])\$(?!\$)", body)) % 2:
-        errors.append("数学公式定界符未配对")
+    errors.extend(check_math(md))
     if md.count(chr(96)*3) % 2:
         errors.append("代码围栏未闭合")
     for image in image_paths(md):
         if not re.fullmatch(r"images/\d+-[0-9a-f]{12}\.jpg",image) or not (folder/image).is_file():
             errors.append("图片路径无效：" + image)
-    links = re.findall(r"(?<!!)\[[^\]]*\]\(([^)]+)\)",md)
+    links = re.findall(r"(?<!!)\[[^\]]*\]\(([^)]+)\)",prose_only(md))
     prefix, suffix = link(meta,0).rsplit("0",1)
     valid = []
     for dest in links:
@@ -133,6 +189,15 @@ def check(folder, meta, md):
     return errors
 
 
+def review(folder, meta, md):
+    errors = check(folder, meta, md)
+    warnings = ['本检查验证公式可渲染、图片和链接格式，不验证数学结论、答案或引用含义。']
+    if meta.get('media') and not meta.get('url'):
+        warnings.append('回看使用本机媒体绝对路径；移动媒体或分享讲义后需重新关联，跳转取决于阅读器。')
+    return {'errors':errors, 'warnings':warnings, 'format_passed':not errors,
+            'content_verified':False}
+
+
 def safe(value):
     value = re.sub(r'[\x00-\x1f<>:"/\\|?*\[\]#]', "_", str(value)).strip(" .")[:65].rstrip(" .")
     if re.match(r"^(CON|NUL|PRN|AUX|COM\d|LPT\d)(\.|$)",value,re.I):
@@ -140,18 +205,41 @@ def safe(value):
     return value or "待分类"
 
 
+def natural_title(value):
+    return [int(part) if part.isdigit() else part.casefold()
+            for part in re.split(r'(\d+)', value)]
+
+
+def write_indexes(root, records):
+    lines = ['# 视频学习资料库']
+    for group in sorted({r['topic'] for r in records.values()}):
+        lines += ['', '## '+group, '']
+        for entry in sorted(records.values(), key=lambda r:natural_title(r['title'])):
+            if entry['topic'] != group:
+                continue
+            directory = Path(entry['dir'])
+            latest = entry.get('latest', '讲义.md')
+            target = quote((directory/latest).as_posix())
+            versions = quote((directory/'版本.md').as_posix())
+            text = f'- [{safe(entry["title"])}]({target})'
+            if (root/directory/'版本.md').exists():
+                text += f' · [历史版本与批注]({versions})'
+            lines.append(text)
+    write(root/'索引.md', '\n'.join(lines)+'\n')
+
+
 def archive(folder, meta, args):
     md = args["markdown"].strip()
-    errors = check(folder,meta,md)
-    if errors:
-        return {"saved":False,"errors":errors}
+    report = review(folder,meta,md)
+    if report['errors']:
+        return {"saved":False, **report}
     root = library()
     root.mkdir(parents=True,exist_ok=True)
     with FileLock(str(root/".archive.lock"),timeout=60):
         db = root/".lectures.json"
         records = read_json(db) if db.exists() else {}
         entry = records.get(meta["key"],{})
-        topic = entry.get("topic") or safe(args.get("topic") or "待分类")
+        topic = safe(args['topic']) if args.get('topic') else entry.get('topic', '待分类')
         relative = entry.get("dir") or str(Path(topic)/(safe(meta["title"])+" ["+safe(meta["key"])+"]"))
         dest = root/relative
         dest.mkdir(parents=True,exist_ok=True)
@@ -166,25 +254,34 @@ def archive(folder, meta, args):
                 for begin,_,text in meta["rows"])
         note = dest/"讲义.md"
         new = md+"\n\n---\n材料来源："+meta["source"]+"\n"
-        import hashlib
         digest = lambda data: hashlib.sha256(data).hexdigest()
         edited = note.exists() and digest(note.read_bytes()) != entry.get("hash")
+        versions = entry.get('versions', [])
+        if note.exists() and not any(v['file']=='讲义.md' for v in versions):
+            versions.append({'file':'讲义.md', 'updated':'旧版'})
         if edited:
             note = dest/("讲义-新版-"+uuid.uuid4().hex[:8]+".md")
         write(note,new)
+        now = datetime.now(timezone.utc).isoformat(timespec='seconds')
+        versions = [v for v in versions if v['file'] != note.name]
+        versions.append({'file':note.name, 'updated':now})
+        report['checked_at'] = now
+        report['note_sha256'] = digest(note.read_bytes())
+        write(note.with_suffix('.检查.json'), json.dumps(report,ensure_ascii=False,indent=2))
         records[meta["key"]] = dict(dir=relative,topic=topic,title=meta["title"],
-                                    hash=entry.get("hash") if edited else digest(note.read_bytes()))
+                                    hash=entry.get("hash") if edited else digest(note.read_bytes()),
+                                    latest=note.name, versions=versions, updated=now)
         write(db,json.dumps(records,ensure_ascii=False,indent=2))
-        lines = ["# 视频学习资料库"]
-        topics = sorted({r["topic"] for r in records.values()})
-        for group in topics:
-            lines += ["", "## "+group, ""]
-            for r in sorted(records.values(),key=lambda x:x["title"]):
-                if r["topic"] == group:
-                    target = quote((Path(r["dir"])/"讲义.md").as_posix())
-                    lines.append(f'- [{safe(r["title"])}]({target})')
-        write(root/"索引.md","\n".join(lines)+"\n")
-        return {"saved":True,"note":str(note),"index":str(root/"索引.md"),"protected_edits":edited}
+        history = ['# '+safe(meta['title'])+' · 版本', '',
+                   '总索引指向最新生成版本；旧稿和手写批注可从这里打开。', '']
+        for version in reversed(versions):
+            label = '最新生成' if version['file']==note.name else '保留版本'
+            history.append(f'- [{label} · {version["updated"]}]({quote(version["file"])})')
+        write(dest/'版本.md', '\n'.join(history)+'\n')
+        write_indexes(root, records)
+        return {"saved":True,"note":str(note),"index":str(root/"索引.md"),
+                "versions":str(dest/'版本.md'),"protected_edits":edited,
+                'report':str(note.with_suffix('.检查.json')), **report}
 
 
 def dispatch(action,args):
@@ -198,12 +295,14 @@ def dispatch(action,args):
     meta = read_json(folder/"material.json")
     if action=="read":
         return read(meta,args)
+    if action=='evidence':
+        return evidence(meta,args['seconds'])
     if action=="frames":
         from frames import extract
         with FileLock(str(folder/".frames.lock"),timeout=600):
             return extract(folder,meta,args)
     if action=="check":
-        return {"errors":check(folder,meta,args["markdown"])}
+        return review(folder,meta,args['markdown'])
     if action=="archive":
         return archive(folder,meta,args)
     raise ValueError("未知工具")

@@ -1,6 +1,7 @@
 # 发布产物
 outputs/
 *.tgz
+node_modules/
 
 # Python
 __pycache__/
