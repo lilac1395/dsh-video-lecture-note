@@ -1,0 +1,6 @@
+yt-dlp[default]
+faster-whisper
+rapidocr-onnxruntime
+filelock
+pysubs2
+pillow

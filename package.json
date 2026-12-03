@@ -1,0 +1,58 @@
+{
+  "name": "dsh-video-lecture-note",
+  "version": "1.0.2",
+  "description": "将 B 站和 YouTube 教学视频整理为带图讲义",
+  "license": "MIT",
+  "author": "lilac",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "worker.py",
+    "source.py",
+    "frames.py",
+    "cordis.patch.yml",
+    "LECTURE.md",
+    "requirements.txt",
+    "install.ps1",
+    "README.md"
+  ],
+  "scripts": {
+    "bundle": "python build_share.py"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "cordis",
+    "video",
+    "lecture",
+    "note",
+    "bilibili",
+    "youtube",
+    "whisper",
+    "ocr"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lilac1395/dsh-video-lecture-note.git"
+  },
+  "homepage": "https://github.com/lilac1395/dsh-video-lecture-note#readme",
+  "bugs": {
+    "url": "https://github.com/lilac1395/dsh-video-lecture-note/issues"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
